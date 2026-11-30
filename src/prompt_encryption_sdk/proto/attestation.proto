@@ -147,6 +147,28 @@ enum HardwareModel {
   HARDWARE_MODEL_SEV_SNP = 3;
 }
 
+// The expected container restart policy. The values match the
+// `submods.container.restart_policy` claim strings "Always", "OnFailure", and
+// "Never".
+enum ContainerRestartPolicy {
+  CONTAINER_RESTART_POLICY_UNSPECIFIED = 0;
+  CONTAINER_RESTART_POLICY_ALWAYS = 1;
+  CONTAINER_RESTART_POLICY_ON_FAILURE = 2;
+  CONTAINER_RESTART_POLICY_NEVER = 3;
+}
+
+// Restricts the environment variables that the workload operator overrides at
+// launch, as reported in the token's `submods.container.env_override` claim.
+// Only the variable names are checked, not their values. This policy does not
+// check command overrides (`submods.container.cmd_override`), so the operator
+// can still change the container arguments when the image allows it.
+message EnvOverridePolicy {
+  // The environment variable names that the operator may override. Every key
+  // in the `env_override` claim must be listed here. When this message is set
+  // and `allowed_keys` is empty, any override is rejected.
+  repeated string allowed_keys = 1;
+}
+
 // Defines the validation rules for the confidential workload itself.
 message WorkloadPolicy {
   // The SHA256 hash of the trusted workload image.
@@ -169,6 +191,17 @@ message WorkloadPolicy {
   //   uses both the specified signing algorithm (e.g., "ECDSA_P256_SHA256",
   //   "RSASSA_PSS_SHA256", "RSASSA_PKCS1V15_SHA256") and the given key_id.
   repeated string image_signatures = 3;
+
+  // When set, requires that the token's `submods.container.restart_policy`
+  // claim equals this policy.
+  ContainerRestartPolicy restart_policy = 4;
+
+  // When set, requires that every key in the token's
+  // `submods.container.env_override` claim is allowed by this policy. When
+  // unset, operator overrides are not checked. A missing claim counts as no
+  // overrides. This field does not require a Confidential Space token; set
+  // `confidential_space` or pin the image for that.
+  EnvOverridePolicy env_override_policy = 5;
 }
 
 // Defines the expected properties of the GCE instance running the workload.
@@ -192,6 +225,18 @@ message ConfidentialSpacePolicy {
   // "LATEST", "USABLE"). Every attribute listed here must be present in the
   // token's `submods.confidential_space.support_attributes` claim.
   repeated string support_attributes = 3;
+
+  // When set, requires that the token's `swversion` claim is at least this
+  // Confidential Space image version. Both values use the 6-digit `YYMM##`
+  // format that Confidential Space images report (e.g., "250200"). The value
+  // must be exactly 6 digits: an 8-digit `YYYYMM##` value or any other format
+  // causes every token to be rejected. A token whose `swversion` claim is not a
+  // single 6-digit value is also rejected.
+  string min_swversion = 4;
+
+  // When true, requires that the token's
+  // `submods.confidential_space.monitoring_enabled.memory` claim is false.
+  bool require_memory_monitoring_disabled = 5;
 }
 
 // AttestationPolicy defines the rules for validating an attestation report.
