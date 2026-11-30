@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import ssl
 import types
 from typing import Any, Protocol
@@ -57,6 +58,9 @@ _GCA_STRING_BY_RESTART_POLICY = types.MappingProxyType({
 })
 _EXPECTED_CS_SWNAME = "CONFIDENTIAL_SPACE"
 _EXPECTED_CS_DBGSTAT = "disabled-since-boot"
+# Confidential Space images report `swversion` as a 6-digit `YYMM##` string,
+# where `##` counts earlier releases in the same month (e.g., "250200").
+_CS_SWVERSION_PATTERN = re.compile(r"[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{2}")
 
 
 def _safe_get_map(data: Any, key: str) -> Mapping[str, Any]:
@@ -226,6 +230,90 @@ def _parse_support_attributes(
   return set(attrs)
 
 
+def _is_cs_swversion(value: Any) -> bool:
+  """Returns whether `value` is a 6-digit `YYMM##` image version string."""
+  return isinstance(value, str) and bool(
+      _CS_SWVERSION_PATTERN.fullmatch(value)
+  )
+
+
+def _validate_min_swversion(
+    claims: Mapping[str, Any], min_swversion: str
+) -> None:
+  """Validates that the token's `swversion` claim is at least `min_swversion`.
+
+  Args:
+      claims: The decoded top-level OIDC token claims.
+      min_swversion: The minimum Confidential Space image version.
+
+  Raises:
+      PolicyViolationError: If `min_swversion` or the claim is not a 6-digit
+        `YYMM##` version, or the image is older than the minimum.
+  """
+  if not _is_cs_swversion(min_swversion):
+    raise exceptions.PolicyViolationError(
+        f"Policy min_swversion {min_swversion!r} is not a 6-digit YYMM##"
+        " image version."
+    )
+  token_swversion = claims.get("swversion")
+  if (
+      not isinstance(token_swversion, list)
+      or len(token_swversion) != 1
+      or not _is_cs_swversion(token_swversion[0])
+  ):
+    raise exceptions.PolicyViolationError(
+        f"Malformed swversion claim: {token_swversion!r}"
+    )
+  if int(token_swversion[0]) < int(min_swversion):
+    raise exceptions.PolicyViolationError(
+        f"Confidential Space image version {token_swversion[0]!r} is older"
+        f" than the required minimum {min_swversion!r}"
+    )
+
+
+def _validate_memory_monitoring_disabled(
+    cs_claims: Mapping[str, Any],
+) -> None:
+  """Validates that the token reports memory monitoring as disabled.
+
+  Requires `submods.confidential_space.monitoring_enabled.memory` to be
+  exactly `False`. A missing or non-boolean claim fails closed.
+
+  Args:
+      cs_claims: The `submods.confidential_space` claims mapping from the token.
+
+  Raises:
+      PolicyViolationError: If the claim is not exactly `False`.
+  """
+  monitoring = cs_claims.get("monitoring_enabled")
+  memory = monitoring.get("memory") if isinstance(monitoring, Mapping) else None
+  if not isinstance(memory, bool) or memory:
+    raise exceptions.PolicyViolationError(
+        "Memory monitoring must be disabled, got monitoring_enabled ="
+        f" {monitoring!r}"
+    )
+
+
+def _get_cs_claims(submods: Mapping[str, Any]) -> Mapping[str, Any]:
+  """Returns the `submods.confidential_space` claims mapping from the token.
+
+  Args:
+      submods: The `submods` claims mapping from the token.
+
+  Returns:
+      The `confidential_space` claims, or an empty mapping if absent.
+
+  Raises:
+      PolicyViolationError: If `confidential_space` is not a mapping.
+  """
+  try:
+    return _safe_get_map(submods, "confidential_space")
+  except exceptions.AttestationVerificationError as e:
+    raise exceptions.PolicyViolationError(
+        f"Malformed token structure: {e}"
+    ) from e
+
+
 def _validate_confidential_space_policy(
     claims: Mapping[str, Any],
     submods: Mapping[str, Any],
@@ -265,13 +353,7 @@ def _validate_confidential_space_policy(
       )
 
   if cs_policy.support_attributes:
-    try:
-      cs_claims = _safe_get_map(submods, "confidential_space")
-    except exceptions.AttestationVerificationError as e:
-      raise exceptions.PolicyViolationError(
-          f"Malformed token structure: {e}"
-      ) from e
-    token_support_attrs = _parse_support_attributes(cs_claims)
+    token_support_attrs = _parse_support_attributes(_get_cs_claims(submods))
     for required_attr in cs_policy.support_attributes:
       if required_attr not in token_support_attrs:
         raise exceptions.PolicyViolationError(
@@ -279,6 +361,12 @@ def _validate_confidential_space_policy(
             f" {required_attr}. Found attributes:"
             f" {sorted(token_support_attrs)}"
         )
+
+  if cs_policy.min_swversion:
+    _validate_min_swversion(claims, cs_policy.min_swversion)
+
+  if cs_policy.require_memory_monitoring_disabled:
+    _validate_memory_monitoring_disabled(_get_cs_claims(submods))
 
 
 def verify_oidc_jwt(
@@ -454,7 +542,17 @@ class AttestationValidator:
         `OIDCTokenValidator` is created and owned by this instance; a
         caller-supplied validator is not closed by `close()`.
       pem_loader: Callable used to parse PEM-encoded ECDSA public keys.
+
+    Raises:
+      ValueError: If `policy.confidential_space.min_swversion` is set but is
+        not a 6-digit `YYMM##` image version.
     """
+    min_swversion = policy.confidential_space.min_swversion if policy else ""
+    if min_swversion and not _is_cs_swversion(min_swversion):
+      raise ValueError(
+          f"Policy min_swversion {min_swversion!r} is not a 6-digit YYMM##"
+          " image version."
+      )
     self._policy = policy
     if oidc_validator is None:
       owned_validator = OIDCTokenValidator()

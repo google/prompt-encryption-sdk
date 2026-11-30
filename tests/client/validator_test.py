@@ -824,6 +824,179 @@ class AttestationValidatorTest(parameterized.TestCase):
           },
           "Missing required Confidential Space support attribute: STABLE",
       ),
+      (
+          "swversion_older_than_minimum",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["241000"]},
+          (
+              "Confidential Space image version '241000' is older than the"
+              " required minimum '250200'"
+          ),
+      ),
+      (
+          "swversion_missing",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE"},
+          "Malformed swversion claim: None",
+      ),
+      (
+          "swversion_not_a_list",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": "250200"},
+          "Malformed swversion claim: '250200'",
+      ),
+      (
+          "swversion_empty_list",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": []},
+          r"Malformed swversion claim: \[\]",
+      ),
+      (
+          "swversion_multiple_values",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["250200", "250300"]},
+          "Malformed swversion claim",
+      ),
+      (
+          "swversion_non_string_value",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": [250300]},
+          r"Malformed swversion claim: \[250300\]",
+      ),
+      (
+          "swversion_eight_digits",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["20250300"]},
+          r"Malformed swversion claim: \['20250300'\]",
+      ),
+      (
+          "swversion_invalid_month",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["251300"]},
+          r"Malformed swversion claim: \['251300'\]",
+      ),
+      (
+          "swversion_month_zero",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["250000"]},
+          r"Malformed swversion claim: \['250000'\]",
+      ),
+      (
+          "swversion_extra_trailing_digit",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["2401000"]},
+          r"Malformed swversion claim: \['2401000'\]",
+      ),
+      (
+          "policy_min_swversion_five_digits",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="50200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["250300"]},
+          "Policy min_swversion '50200' is not a 6-digit YYMM## image version",
+      ),
+      (
+          "policy_min_swversion_eight_digits",
+          attestation_pb2.ConfidentialSpacePolicy(min_swversion="20250200"),
+          {"swname": "CONFIDENTIAL_SPACE", "swversion": ["250300"]},
+          (
+              "Policy min_swversion '20250200' is not a 6-digit YYMM## image"
+              " version"
+          ),
+      ),
+      (
+          "memory_monitoring_enabled",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {
+                  "confidential_space": {"monitoring_enabled": {"memory": True}}
+              },
+          },
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "memory_monitoring_claim_missing",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {"confidential_space": {"support_attributes": []}},
+          },
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "memory_monitoring_non_bool",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {
+                  "confidential_space": {
+                      "monitoring_enabled": {"memory": "false"}
+                  }
+              },
+          },
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "memory_monitoring_falsy_int",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {
+                  "confidential_space": {"monitoring_enabled": {"memory": 0}}
+              },
+          },
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "monitoring_enabled_not_a_mapping",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {
+                  "confidential_space": {"monitoring_enabled": [False]}
+              },
+          },
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "memory_monitoring_malformed_confidential_space_submod",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {"confidential_space": "not_a_dict"},
+          },
+          "Malformed token structure",
+      ),
+      (
+          "memory_monitoring_confidential_space_submod_missing",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {"swname": "CONFIDENTIAL_SPACE"},
+          "Memory monitoring must be disabled",
+      ),
+      (
+          "memory_monitoring_enabled_empty",
+          attestation_pb2.ConfidentialSpacePolicy(
+              require_memory_monitoring_disabled=True
+          ),
+          {
+              "swname": "CONFIDENTIAL_SPACE",
+              "submods": {"confidential_space": {"monitoring_enabled": {}}},
+          },
+          "Memory monitoring must be disabled",
+      ),
   )
   def test_enforce_policy_confidential_space_violation_fails(
       self, cs_policy, claim_overrides, expected_error
@@ -842,6 +1015,56 @@ class AttestationValidatorTest(parameterized.TestCase):
         exceptions.PolicyViolationError, expected_error
     ):
       self.validator._enforce_policy(claims)
+
+  @parameterized.named_parameters(
+      ("swversion_equal_to_minimum", "250200", ["250200"]),
+      ("swversion_newer_month", "250200", ["250300"]),
+      ("swversion_newer_year", "251200", ["260100"]),
+      ("swversion_release_suffix", "261000", ["261001"]),
+  )
+  def test_enforce_policy_min_swversion_success(
+      self, min_swversion, token_swversion
+  ):
+    """Tests that images at or above the minimum version pass."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        confidential_space=attestation_pb2.ConfidentialSpacePolicy(
+            min_swversion=min_swversion
+        )
+    )
+    claims = _get_valid_claims()
+    claims["swname"] = "CONFIDENTIAL_SPACE"
+    claims["swversion"] = token_swversion
+    self.validator._enforce_policy(claims)
+
+  @parameterized.named_parameters(
+      ("eight_digits", "20250200"),
+      ("five_digits", "50200"),
+  )
+  def test_init_rejects_malformed_min_swversion(self, min_swversion):
+    """Tests that a bad `min_swversion` fails at construction time."""
+    policy = attestation_pb2.AttestationPolicy(
+        confidential_space=attestation_pb2.ConfidentialSpacePolicy(
+            min_swversion=min_swversion
+        )
+    )
+    with self.assertRaisesRegex(
+        ValueError, "is not a 6-digit YYMM## image version"
+    ):
+      validator.AttestationValidator(policy, pem_loader=self.mock_pem_loader)
+
+  def test_enforce_policy_memory_monitoring_disabled_success(self):
+    """Tests that a token reporting memory monitoring off passes."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        confidential_space=attestation_pb2.ConfidentialSpacePolicy(
+            require_memory_monitoring_disabled=True
+        )
+    )
+    claims = _get_valid_claims()
+    claims["swname"] = "CONFIDENTIAL_SPACE"
+    claims["submods"]["confidential_space"] = {
+        "monitoring_enabled": {"memory": False}
+    }
+    self.validator._enforce_policy(claims)
 
   def test_validate_with_sanitized_confidential_space_token_claims(self):
     """Tests end-to-end validate() against a sanitized GCA Confidential Space token payload."""
@@ -863,6 +1086,8 @@ class AttestationValidatorTest(parameterized.TestCase):
             require_debug_disabled=True,
             require_secboot=True,
             support_attributes=["STABLE"],
+            min_swversion="250200",
+            require_memory_monitoring_disabled=True,
         ),
     )
     sanitized_gca_claims = {
@@ -881,6 +1106,7 @@ class AttestationValidatorTest(parameterized.TestCase):
         "secboot": True,
         "submods": {
             "confidential_space": {
+                "monitoring_enabled": {"memory": False},
                 "support_attributes": ["STABLE", "USABLE"],
             },
             "container": {
