@@ -515,6 +515,193 @@ class AttestationValidatorTest(parameterized.TestCase):
     ):
       self.validator._enforce_policy(claims)
 
+  @parameterized.named_parameters(
+      (
+          "restart_policy_never_matches",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_NEVER
+          ),
+          {"restart_policy": "Never"},
+      ),
+      (
+          "restart_policy_always_matches",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_ALWAYS
+          ),
+          {"restart_policy": "Always"},
+      ),
+      (
+          "restart_policy_on_failure_matches",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_ON_FAILURE
+          ),
+          {"restart_policy": "OnFailure"},
+      ),
+      (
+          "env_override_key_allowed",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy(
+                  allowed_keys=["SERVER_ADDRESS", "LOG_LEVEL"]
+              )
+          ),
+          {"env_override": {"SERVER_ADDRESS": "10.0.0.1"}},
+      ),
+      (
+          "env_override_claim_absent_with_empty_allowlist",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy()
+          ),
+          {},
+      ),
+      (
+          "env_override_unchecked_when_policy_unset",
+          attestation_pb2.WorkloadPolicy(image_hash=_FAKE_IMAGE_HASH),
+          {"env_override": {"ANY_KEY": "any-value"}},
+      ),
+  )
+  def test_enforce_policy_container_launch_checks_success(
+      self, workload_policy, container_overrides
+  ):
+    """Tests that matching restart policy and env override claims pass."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        workload=workload_policy
+    )
+    claims = _get_valid_claims()
+    claims["submods"]["container"].update(container_overrides)
+    self.validator._enforce_policy(claims)
+
+  @parameterized.named_parameters(
+      (
+          "restart_policy_mismatch",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_NEVER
+          ),
+          {"restart_policy": "Always"},
+          "Container restart policy mismatch. Expected 'Never', got 'Always'",
+      ),
+      (
+          "restart_policy_wrong_case",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_ON_FAILURE
+          ),
+          {"restart_policy": "onfailure"},
+          (
+              "Container restart policy mismatch. Expected 'OnFailure', got"
+              " 'onfailure'"
+          ),
+      ),
+      (
+          "restart_policy_missing",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_ALWAYS
+          ),
+          {},
+          "Container restart policy mismatch. Expected 'Always', got None",
+      ),
+      (
+          "restart_policy_unknown_enum",
+          attestation_pb2.WorkloadPolicy(restart_policy=999),
+          {"restart_policy": "Never"},
+          "not supported by the validator",
+      ),
+      (
+          "restart_policy_negative_enum",
+          attestation_pb2.WorkloadPolicy(restart_policy=-1),
+          {"restart_policy": "Never"},
+          "not supported by the validator",
+      ),
+      (
+          "restart_policy_non_string_claim",
+          attestation_pb2.WorkloadPolicy(
+              restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_NEVER
+          ),
+          {"restart_policy": 1},
+          "Container restart policy mismatch. Expected 'Never', got 1",
+      ),
+      (
+          "env_override_empty_allowlist_rejects_any_override",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy()
+          ),
+          {"env_override": {"SERVER_ADDRESS": "10.0.0.1"}},
+          r"not allowed by policy: \['SERVER_ADDRESS'\]",
+      ),
+      (
+          "env_override_key_not_allowed",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy(
+                  allowed_keys=["SERVER_ADDRESS"]
+              )
+          ),
+          {
+              "env_override": {
+                  "SERVER_ADDRESS": "10.0.0.1",
+                  "MODEL_BUCKET": "gs://untrusted",
+              }
+          },
+          r"not allowed by policy: \['MODEL_BUCKET'\]",
+      ),
+      (
+          "env_override_not_a_mapping",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy(
+                  allowed_keys=["SERVER_ADDRESS"]
+              )
+          ),
+          {"env_override": ["SERVER_ADDRESS"]},
+          "Malformed env_override claim.",
+      ),
+      (
+          "env_override_non_string_value",
+          attestation_pb2.WorkloadPolicy(
+              env_override_policy=attestation_pb2.EnvOverridePolicy(
+                  allowed_keys=["SERVER_ADDRESS"]
+              )
+          ),
+          {"env_override": {"SERVER_ADDRESS": 1}},
+          "Malformed env_override claim.",
+      ),
+  )
+  def test_enforce_policy_container_launch_checks_fail(
+      self, workload_policy, container_overrides, expected_error
+  ):
+    """Tests that restart policy and env override violations fail closed."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        workload=workload_policy
+    )
+    claims = _get_valid_claims()
+    claims["submods"]["container"].update(container_overrides)
+    with self.assertRaisesRegex(
+        exceptions.PolicyViolationError, expected_error
+    ):
+      self.validator._enforce_policy(claims)
+
+  def test_enforce_policy_env_override_passes_without_container_claims(self):
+    """Tests that a missing `submods.container` counts as no env overrides."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        workload=attestation_pb2.WorkloadPolicy(
+            env_override_policy=attestation_pb2.EnvOverridePolicy()
+        )
+    )
+    claims = _get_valid_claims()
+    del claims["submods"]["container"]
+    self.validator._enforce_policy(claims)
+
+  def test_enforce_policy_restart_policy_fails_without_container_claims(self):
+    """Tests that a missing `submods.container` fails the restart policy check."""
+    self.validator._policy = attestation_pb2.AttestationPolicy(
+        workload=attestation_pb2.WorkloadPolicy(
+            restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_NEVER
+        )
+    )
+    claims = _get_valid_claims()
+    del claims["submods"]["container"]
+    with self.assertRaisesRegex(
+        exceptions.PolicyViolationError,
+        "Container restart policy mismatch. Expected 'Never', got None",
+    ):
+      self.validator._enforce_policy(claims)
+
   def test_enforce_policy_confidential_space_success(self):
     """Tests that ConfidentialSpacePolicy passes when all platform claims match."""
     self.validator._policy = attestation_pb2.AttestationPolicy(
@@ -663,6 +850,8 @@ class AttestationValidatorTest(parameterized.TestCase):
         workload=attestation_pb2.WorkloadPolicy(
             image_hash=_FAKE_IMAGE_HASH,
             signing_key_id=_FAKE_SIGNING_KEY,
+            restart_policy=attestation_pb2.CONTAINER_RESTART_POLICY_NEVER,
+            env_override_policy=attestation_pb2.EnvOverridePolicy(),
         ),
         gce_instance=attestation_pb2.GceInstancePolicy(
             project_id=_FAKE_PROJECT,

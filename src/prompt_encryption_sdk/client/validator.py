@@ -50,6 +50,11 @@ _GCA_STRING_BY_HW_MODEL = types.MappingProxyType({
     attestation_pb2.HARDWARE_MODEL_SEV_SNP: "GCP_AMD_SEV_SNP",
 })
 _GCE_POLICY_FIELDS = ("project_id", "zone", "instance_id", "instance_name")
+_GCA_STRING_BY_RESTART_POLICY = types.MappingProxyType({
+    attestation_pb2.CONTAINER_RESTART_POLICY_ALWAYS: "Always",
+    attestation_pb2.CONTAINER_RESTART_POLICY_ON_FAILURE: "OnFailure",
+    attestation_pb2.CONTAINER_RESTART_POLICY_NEVER: "Never",
+})
 _EXPECTED_CS_SWNAME = "CONFIDENTIAL_SPACE"
 _EXPECTED_CS_DBGSTAT = "disabled-since-boot"
 
@@ -137,6 +142,66 @@ def verified_expiry(claims: Mapping[str, Any]) -> float:
   if not math.isfinite(exp_seconds):
     raise error
   return exp_seconds
+
+
+def _validate_restart_policy(
+    container_claims: Mapping[str, Any],
+    expected_policy: attestation_pb2.ContainerRestartPolicy,
+) -> None:
+  """Validates the `submods.container.restart_policy` claim.
+
+  Args:
+      container_claims: The `submods.container` claims mapping from the token.
+      expected_policy: The restart policy that the workload must use.
+
+  Raises:
+      PolicyViolationError: If the policy value is unknown to the validator,
+        or the claim is missing or does not match.
+  """
+  expected = _GCA_STRING_BY_RESTART_POLICY.get(expected_policy)
+  if expected is None:
+    raise exceptions.PolicyViolationError(
+        f"Policy requires container restart policy {expected_policy}, but"
+        " this policy is not supported by the validator."
+    )
+  token_policy = container_claims.get("restart_policy")
+  if token_policy != expected:
+    raise exceptions.PolicyViolationError(
+        f"Container restart policy mismatch. Expected {expected!r}, got"
+        f" {token_policy!r}"
+    )
+
+
+def _validate_env_overrides(
+    container_claims: Mapping[str, Any],
+    env_policy: attestation_pb2.EnvOverridePolicy,
+) -> None:
+  """Validates the `submods.container.env_override` claim.
+
+  GCA omits the claim when the operator overrides no environment variables, so
+  a missing claim passes.
+
+  Args:
+      container_claims: The `submods.container` claims mapping from the token.
+      env_policy: The environment variable names that the operator may
+        override.
+
+  Raises:
+      PolicyViolationError: If the claim is not a string-to-string mapping, or
+        contains a key that the policy does not allow.
+  """
+  env_override = container_claims.get("env_override", {})
+  if not isinstance(env_override, Mapping) or not all(
+      isinstance(key, str) and isinstance(value, str)
+      for key, value in env_override.items()
+  ):
+    raise exceptions.PolicyViolationError("Malformed env_override claim.")
+  disallowed_keys = sorted(set(env_override) - set(env_policy.allowed_keys))
+  if disallowed_keys:
+    raise exceptions.PolicyViolationError(
+        "Container environment overrides not allowed by policy:"
+        f" {disallowed_keys}"
+    )
 
 
 def _parse_support_attributes(
@@ -586,7 +651,10 @@ class AttestationValidator:
 
     This function follows a "strict validation" model: it only validates fields
     explicitly set in the policy. If a policy field is set but the corresponding
-    claim is missing or mismatched, a PolicyViolationError is raised.
+    claim is missing or mismatched, a PolicyViolationError is raised. One
+    exception: `workload.env_override_policy` treats a missing `env_override`
+    claim (or a missing `submods.container`) as no overrides, because GCA omits
+    the claim when the operator overrides nothing.
 
     Args:
         claims: The decoded OIDC token claims.
@@ -670,6 +738,19 @@ class AttestationValidator:
                 f"Missing required container image signature: {required_sig}."
                 f" Found signatures: {sorted(expected_signatures)}"
             )
+
+      # 2d. Container Launch Validation (operator-controlled launch settings)
+      if (
+          workload_policy.restart_policy
+          != attestation_pb2.CONTAINER_RESTART_POLICY_UNSPECIFIED
+      ):
+        _validate_restart_policy(
+            container_claims, workload_policy.restart_policy
+        )
+      if workload_policy.HasField("env_override_policy"):
+        _validate_env_overrides(
+            container_claims, workload_policy.env_override_policy
+        )
 
     # 3. GCE Instance Policy Validation
     # These properties ensure the workload runs in the correct project/zone
