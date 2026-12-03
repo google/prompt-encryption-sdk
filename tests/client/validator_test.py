@@ -2037,7 +2037,7 @@ class OIDCTokenValidatorTest(parameterized.TestCase):
     mock_jwk_client.return_value.fetch_data.assert_not_called()
 
   def test_validate_token_empty_audience_raises_before_fetch(self):
-    """Tests that an empty expected_audience raises ValueError before fetching JWKS."""
+    """Tests that an empty audience raises before the JWKS fetch."""
     mock_jwk_client = self.enter_context(
         mock.patch.object(jwt, "PyJWKClient", autospec=True)
     )

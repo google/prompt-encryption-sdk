@@ -157,9 +157,6 @@ class FakeGca:
           "OIDC Token validation failed."
       ) from e
 
-  def close(self) -> None:
-    """Matches `validator.OIDCTokenValidator.close`."""
-
   def validator_factory(
       self, policy: attestation_pb2.AttestationPolicy
   ) -> validator.AttestationValidator:
