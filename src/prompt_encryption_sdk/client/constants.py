@@ -14,6 +14,8 @@
 
 """Constants for the Prompt Encryption SDK."""
 
+import datetime
+
 from prompt_encryption_sdk import attestation as attestation_protocol
 
 # The endpoint for the post-handshake attestation RPC.
@@ -41,6 +43,10 @@ EKM_LENGTH: int = attestation_protocol.EKM_LENGTH
 # Default revalidation interval in seconds (55 minutes).
 # GCA tokens typically expire in 1 hour, so we revalidate slightly before.
 DEFAULT_REVALIDATION_TIMEOUT: int = 3300
+# Default OIDC JWT clock-skew leeway for the `nbf` claim (`exp` stays strict).
+# Matches the 60-second inter-TEE skew margin used by connection pooling and
+# covers minor clock lag between peer Confidential Space VMs and GCA.
+DEFAULT_OIDC_CLOCK_SKEW: datetime.timedelta = datetime.timedelta(seconds=60)
 NONCE_LENGTH: int = 32
 DEFAULT_AUDIENCE: str = "https://sts.google.com"
 

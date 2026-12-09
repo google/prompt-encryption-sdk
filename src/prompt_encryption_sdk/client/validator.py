@@ -61,6 +61,16 @@ _EXPECTED_CS_DBGSTAT = "disabled-since-boot"
 # Confidential Space images report `swversion` as a 6-digit `YYMM##` string,
 # where `##` counts earlier releases in the same month (e.g., "250200").
 _CS_SWVERSION_PATTERN = re.compile(r"[0-9]{2}(?:0[1-9]|1[0-2])[0-9]{2}")
+# Matches Tink's upper bound on JWT clock skew (`_MAX_CLOCK_SKEW`).
+_MAX_OIDC_CLOCK_SKEW = datetime.timedelta(minutes=10)
+
+
+def _validate_clock_skew(clock_skew: datetime.timedelta) -> None:
+  """Validates that `clock_skew` is non-negative and within Tink's limit."""
+  if clock_skew < datetime.timedelta(0):
+    raise ValueError("clock_skew must be non-negative.")
+  if clock_skew > _MAX_OIDC_CLOCK_SKEW:
+    raise ValueError("clock_skew must not exceed 10 minutes.")
 
 
 def _safe_get_map(data: Any, key: str) -> Mapping[str, Any]:
@@ -376,6 +386,7 @@ def verify_oidc_jwt(
     expected_issuer: str,
     expected_audience: str,
     fixed_now: datetime.datetime | None = None,
+    clock_skew: datetime.timedelta = datetime.timedelta(0),
 ) -> dict[str, Any]:
   """Verifies an OIDC JWT against a JWK set and returns its claims.
 
@@ -392,13 +403,18 @@ def verify_oidc_jwt(
       have a time zone. If None, the current time is used. Intended for offline
       replay and tests; production callers should leave this as None or use
       `OIDCTokenValidator`.
+    clock_skew: Non-negative leeway (at most 10 minutes) allowed on the `nbf`
+      claim check (`exp` is still enforced strictly against `fixed_now` or
+      current UTC time). Defaults to zero for exact offline replay; live callers
+      using `OIDCTokenValidator` get `constants.DEFAULT_OIDC_CLOCK_SKEW`.
 
   Returns:
     The decoded claims dictionary.
 
   Raises:
-    ValueError: If `expected_issuer` or `expected_audience` is empty, or if
-      `fixed_now` has no time zone.
+    ValueError: If `expected_issuer` or `expected_audience` is empty, if
+      `fixed_now` has no time zone, or if `clock_skew` is negative or exceeds
+      10 minutes.
     exceptions.AttestationVerificationError: If the JWK set is invalid, or the
       token fails signature or claim validation.
   """
@@ -406,11 +422,13 @@ def verify_oidc_jwt(
     raise ValueError("expected_issuer must be a non-empty string.")
   if not expected_audience:
     raise ValueError("expected_audience must be a non-empty string.")
+  _validate_clock_skew(clock_skew)
   jwt_validator = tink_jwt.new_validator(
       expected_issuer=expected_issuer,
       expected_audience=expected_audience,
       expected_type_header="JWT",
       fixed_now=fixed_now,
+      clock_skew=clock_skew,
   )
   try:
     public_keyset_handle = tink_jwt.jwk_set_to_public_keyset_handle(
@@ -418,7 +436,20 @@ def verify_oidc_jwt(
     )
     verifier = public_keyset_handle.primitive(tink_jwt.JwtPublicKeyVerify)
     result = verifier.verify_and_decode(token, jwt_validator)
+    # Tink applies clock_skew symmetrically to both nbf and exp; re-check exp
+    # without skew so already-expired tokens fail fast during attestation.
+    check_now = (
+        fixed_now
+        if fixed_now is not None
+        else datetime.datetime.now(datetime.timezone.utc)
+    )
+    if result.expiration() <= check_now:
+      raise exceptions.AttestationVerificationError(
+          "OIDC Token validation failed: token has expired."
+      )
     return result._raw_jwt._payload
+  except exceptions.AttestationVerificationError:
+    raise
   except Exception as e:
     raise exceptions.AttestationVerificationError(
         "OIDC Token validation failed."
@@ -452,10 +483,29 @@ class OIDCValidator(Protocol):
 
 
 class OIDCTokenValidator:
-  """Validates OIDC tokens issued by Confidential Space using PyJWT."""
+  """Validates OIDC tokens issued by Confidential Space."""
 
-  def __init__(self, session: requests.Session | None = None):
+  def __init__(
+      self,
+      session: requests.Session | None = None,
+      *,
+      clock_skew: datetime.timedelta = constants.DEFAULT_OIDC_CLOCK_SKEW,
+  ):
+    """Initializes the validator.
+
+    Args:
+      session: Optional `requests.Session` for OIDC discovery. If None, a new
+        session is created. `close()` closes the session in both cases.
+      clock_skew: Non-negative leeway (at most 10 minutes) allowed on the `nbf`
+        claim check (`exp` is still enforced strictly without skew). Defaults to
+        `constants.DEFAULT_OIDC_CLOCK_SKEW`.
+
+    Raises:
+      ValueError: If `clock_skew` is negative or exceeds 10 minutes.
+    """
+    _validate_clock_skew(clock_skew)
     self._session = session or requests.Session()
+    self._clock_skew = clock_skew
     self._jwks_client = None
     self._issuer = None
     self._initialize_oidc_config()
@@ -522,6 +572,7 @@ class OIDCTokenValidator:
         jwk_set_json,
         expected_issuer=self._issuer,
         expected_audience=expected_audience,
+        clock_skew=self._clock_skew,
     )
 
 

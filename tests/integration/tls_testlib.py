@@ -98,7 +98,8 @@ class FakeGca:
   validator that `validator.AttestationValidator` accepts in its constructor.
   Tokens are real JWTs that a per-instance secret signs, so the client still
   rejects a token that this fake did not issue, a token for another audience,
-  and an expired token.
+  a not-yet-valid token (`nbf` in the future), and an expired token (with zero
+  clock skew).
   """
 
   def __init__(self):
@@ -127,6 +128,7 @@ class FakeGca:
         "iss": constants.CS_DEFAULT_ISSUER,
         "aud": audience,
         "iat": now,
+        "nbf": now,
         "exp": now + _TOKEN_LIFETIME_SECONDS,
         "eat_nonce": [
             keys.calculate_fingerprint(key_manager.get_current_public_key()),
@@ -154,7 +156,10 @@ class FakeGca:
       *,
       expected_audience: str = constants.DEFAULT_AUDIENCE,
   ) -> dict[str, Any]:
-    """Verifies a token like `validator.OIDCTokenValidator.validate_token`.
+    """Verifies a token with zero clock skew.
+
+    Matches `validator.OIDCTokenValidator.validate_token` except that it keeps
+    zero clock skew on `nbf` for exact boundary tests.
 
     Args:
       token_str: The raw JWT.
@@ -165,8 +170,9 @@ class FakeGca:
 
     Raises:
       exceptions.AttestationVerificationError: If this fake did not issue the
-        token, or if the token is expired, is for another audience or issuer,
-        or does not have the `typ: JWT` header.
+        token, or if the token is expired, is not yet valid (`nbf` in the
+        future), is for another audience or issuer, or does not have the
+        `typ: JWT` header.
     """
     try:
       if jwt.get_unverified_header(token_str).get("typ") != "JWT":

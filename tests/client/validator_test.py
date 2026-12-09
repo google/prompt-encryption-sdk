@@ -1946,6 +1946,9 @@ class OIDCTokenValidatorTest(parameterized.TestCase):
     )
 
     mock_verified_jwt = mock.Mock()
+    mock_verified_jwt.expiration.return_value = datetime.datetime.now(
+        datetime.timezone.utc
+    ) + datetime.timedelta(minutes=5)
     mock_verified_jwt._raw_jwt._payload = {"claim": "value"}
     mock_verifier.verify_and_decode.return_value = mock_verified_jwt
 
@@ -1965,6 +1968,7 @@ class OIDCTokenValidatorTest(parameterized.TestCase):
         expected_audience=constants.DEFAULT_AUDIENCE,
         expected_type_header="JWT",
         fixed_now=None,
+        clock_skew=constants.DEFAULT_OIDC_CLOCK_SKEW,
     )
     mock_verifier.verify_and_decode.assert_called_once_with(
         token, mock_tink_validator
@@ -2128,6 +2132,114 @@ class OIDCTokenValidatorTest(parameterized.TestCase):
           "OIDC Token validation failed",
       ):
         oidc_validator.validate_token(signed_token, **validate_kwargs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="negative",
+          clock_skew=datetime.timedelta(seconds=-1),
+          expected_error="clock_skew must be non-negative",
+      ),
+      dict(
+          testcase_name="exceeds_ten_minutes",
+          clock_skew=datetime.timedelta(minutes=10, seconds=1),
+          expected_error="clock_skew must not exceed 10 minutes",
+      ),
+  )
+  def test_init_rejects_invalid_clock_skew_before_discovery(
+      self, clock_skew, expected_error
+  ):
+    with self.assertRaisesRegex(ValueError, expected_error):
+      validator.OIDCTokenValidator(clock_skew=clock_skew)
+    self.mock_get.assert_not_called()
+
+  def _setup_mock_oidc_jwks_signer(self) -> tink_jwt.JwtPublicKeySign:
+    private_handle = _new_jwt_signing_key()
+    self.mock_get.return_value.status_code = 200
+    self.mock_get.return_value.json.return_value = {
+        "issuer": constants.CS_DEFAULT_ISSUER,
+        "jwks_uri": constants.CS_DEFAULT_JWKS_URI,
+    }
+    mock_jwk_client = self.enter_context(
+        mock.patch.object(jwt, "PyJWKClient", autospec=True)
+    )
+    mock_jwk_client.return_value.fetch_data.return_value = json.loads(
+        _jwk_set_json(private_handle)
+    )
+    return private_handle.primitive(tink_jwt.JwtPublicKeySign)
+
+  def test_validate_token_accepts_future_nbf_within_default_clock_skew(self):
+    signer = self._setup_mock_oidc_jwks_signer()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    expected_exp = now + datetime.timedelta(minutes=5)
+    signed_token = signer.sign_and_encode(
+        tink_jwt.new_raw_jwt(
+            type_header="JWT",
+            issuer=constants.CS_DEFAULT_ISSUER,
+            audiences=[constants.DEFAULT_AUDIENCE],
+            not_before=now + datetime.timedelta(seconds=30),
+            expiration=expected_exp,
+            custom_claims={"claim": "skewed"},
+        )
+    )
+
+    claims = validator.OIDCTokenValidator().validate_token(signed_token)
+
+    self.assertEqual(claims["claim"], "skewed")
+    self.assertEqual(claims["exp"], int(expected_exp.timestamp()))
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="beyond_default_clock_skew",
+          nbf_offset_seconds=120,
+          validator_kwargs={},
+      ),
+      dict(
+          testcase_name="zero_clock_skew_override",
+          nbf_offset_seconds=30,
+          validator_kwargs={"clock_skew": datetime.timedelta(0)},
+      ),
+  )
+  def test_validate_token_rejects_future_nbf_beyond_clock_skew(
+      self, nbf_offset_seconds, validator_kwargs
+  ):
+    signer = self._setup_mock_oidc_jwks_signer()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    signed_token = signer.sign_and_encode(
+        tink_jwt.new_raw_jwt(
+            type_header="JWT",
+            issuer=constants.CS_DEFAULT_ISSUER,
+            audiences=[constants.DEFAULT_AUDIENCE],
+            not_before=now + datetime.timedelta(seconds=nbf_offset_seconds),
+            expiration=now + datetime.timedelta(minutes=5),
+        )
+    )
+
+    oidc_validator = validator.OIDCTokenValidator(**validator_kwargs)
+    with self.assertRaisesRegex(
+        exceptions.AttestationVerificationError, "OIDC Token validation failed"
+    ):
+      oidc_validator.validate_token(signed_token)
+
+  def test_validate_token_rejects_expired_token_even_within_default_clock_skew(
+      self,
+  ):
+    signer = self._setup_mock_oidc_jwks_signer()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    signed_token = signer.sign_and_encode(
+        tink_jwt.new_raw_jwt(
+            type_header="JWT",
+            issuer=constants.CS_DEFAULT_ISSUER,
+            audiences=[constants.DEFAULT_AUDIENCE],
+            not_before=now - datetime.timedelta(minutes=5),
+            expiration=now - datetime.timedelta(seconds=30),
+        )
+    )
+
+    with self.assertRaisesRegex(
+        exceptions.AttestationVerificationError,
+        "OIDC Token validation failed: token has expired",
+    ):
+      validator.OIDCTokenValidator().validate_token(signed_token)
 
 
 def _new_jwt_signing_key() -> tink.KeysetHandle:
@@ -2296,6 +2408,108 @@ class VerifyOidcJwtTest(parameterized.TestCase):
           expected_issuer=expected_issuer,
           expected_audience=expected_audience,
           fixed_now=fixed_now,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="before_not_before_within_skew",
+          fixed_now=_ISSUED_AT - datetime.timedelta(seconds=30),
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+      dict(
+          testcase_name="at_not_before_skew_boundary",
+          fixed_now=_ISSUED_AT - datetime.timedelta(seconds=60),
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+      dict(
+          testcase_name="at_max_clock_skew_boundary",
+          fixed_now=_ISSUED_AT - datetime.timedelta(minutes=10),
+          clock_skew=datetime.timedelta(minutes=10),
+      ),
+  )
+  def test_accepts_token_within_clock_skew(self, fixed_now, clock_skew):
+    private_handle = _new_jwt_signing_key()
+
+    claims = validator.verify_oidc_jwt(
+        _sign_token(private_handle),
+        _jwk_set_json(private_handle),
+        expected_issuer=constants.CS_DEFAULT_ISSUER,
+        expected_audience=constants.DEFAULT_AUDIENCE,
+        fixed_now=fixed_now,
+        clock_skew=clock_skew,
+    )
+
+    self.assertEqual(claims["claim"], "value")
+    self.assertEqual(
+        claims["exp"], int((_ISSUED_AT + _TOKEN_LIFETIME).timestamp())
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="before_not_before_beyond_skew",
+          fixed_now=_ISSUED_AT - datetime.timedelta(seconds=61),
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+      dict(
+          testcase_name="at_expiry_with_clock_skew",
+          fixed_now=_ISSUED_AT + _TOKEN_LIFETIME,
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+      dict(
+          testcase_name="after_expiry_within_clock_skew",
+          fixed_now=_ISSUED_AT
+          + _TOKEN_LIFETIME
+          + datetime.timedelta(seconds=59),
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+      dict(
+          testcase_name="at_expiry_plus_skew_boundary",
+          fixed_now=_ISSUED_AT
+          + _TOKEN_LIFETIME
+          + datetime.timedelta(seconds=60),
+          clock_skew=datetime.timedelta(seconds=60),
+      ),
+  )
+  def test_rejects_token_beyond_clock_skew(self, fixed_now, clock_skew):
+    private_handle = _new_jwt_signing_key()
+
+    with self.assertRaisesRegex(
+        exceptions.AttestationVerificationError, "OIDC Token validation failed"
+    ):
+      validator.verify_oidc_jwt(
+          _sign_token(private_handle),
+          _jwk_set_json(private_handle),
+          expected_issuer=constants.CS_DEFAULT_ISSUER,
+          expected_audience=constants.DEFAULT_AUDIENCE,
+          fixed_now=fixed_now,
+          clock_skew=clock_skew,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="negative_clock_skew",
+          clock_skew=datetime.timedelta(seconds=-1),
+          expected_error="clock_skew must be non-negative",
+      ),
+      dict(
+          testcase_name="clock_skew_exceeds_maximum",
+          clock_skew=datetime.timedelta(minutes=10, seconds=1),
+          expected_error="clock_skew must not exceed 10 minutes",
+      ),
+  )
+  def test_invalid_clock_skew_raises_value_error(
+      self, clock_skew, expected_error
+  ):
+    private_handle = _new_jwt_signing_key()
+
+    with self.assertRaisesRegex(ValueError, expected_error):
+      validator.verify_oidc_jwt(
+          _sign_token(private_handle),
+          _jwk_set_json(private_handle),
+          expected_issuer=constants.CS_DEFAULT_ISSUER,
+          expected_audience=constants.DEFAULT_AUDIENCE,
+          fixed_now=_ISSUED_AT + datetime.timedelta(minutes=30),
+          clock_skew=clock_skew,
       )
 
 

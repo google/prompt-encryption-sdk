@@ -55,10 +55,12 @@ class FakeGca:
   """Stands in for GCA, both as the token issuer and as the OIDC validator.
 
   Tokens are real JWTs that a per-instance secret signs. `validate_token`
-  checks them like `validator.OIDCTokenValidator` does: the signature, the
-  `typ` header, the issuer, the audience, and the expiry, with no clock skew
-  allowance. Unlike `tls_testlib.FakeGca`, it can issue a token with any
-  expiry, which the expiry tests need.
+  checks the signature, the `typ` header, the issuer, the audience, `nbf`, and
+  `exp`, keeping zero clock skew for exact boundary tests (unlike
+  `validator.OIDCTokenValidator`, which allows
+  `constants.DEFAULT_OIDC_CLOCK_SKEW` on `nbf` by default). Unlike
+  `tls_testlib.FakeGca`, it can issue a token with any expiry, which the expiry
+  tests need.
   """
 
   def __init__(self):
@@ -94,6 +96,7 @@ class FakeGca:
         "iss": constants.CS_DEFAULT_ISSUER,
         "aud": audience,
         "iat": now,
+        "nbf": now,
         "exp": (
             now + _TOKEN_LIFETIME_SECONDS
             if expires_at is None
@@ -126,7 +129,10 @@ class FakeGca:
       *,
       expected_audience: str = constants.DEFAULT_AUDIENCE,
   ) -> dict[str, Any]:
-    """Verifies a token like `validator.OIDCTokenValidator.validate_token`.
+    """Verifies a token with zero clock skew.
+
+    Matches `validator.OIDCTokenValidator.validate_token` except that it keeps
+    zero clock skew on `nbf` for exact boundary tests.
 
     Args:
       token_str: The raw JWT.
@@ -137,8 +143,9 @@ class FakeGca:
 
     Raises:
       exceptions.AttestationVerificationError: If this fake did not issue the
-        token, or if the token is expired, is for another audience or issuer,
-        or does not have the `typ: JWT` header.
+        token, or if the token is expired, is not yet valid (`nbf` in the
+        future), is for another audience or issuer, or does not have the
+        `typ: JWT` header.
     """
     try:
       if jwt.get_unverified_header(token_str).get("typ") != "JWT":
