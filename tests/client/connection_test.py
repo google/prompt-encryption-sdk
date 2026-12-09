@@ -18,6 +18,7 @@ import json
 import socket
 import ssl
 import time
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -34,6 +35,7 @@ import tink
 import urllib3
 from urllib3.connection import HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.util import ssl_ as urllib3_ssl
 
 
 class AttestedHTTPSConnectionTest(parameterized.TestCase):
@@ -54,6 +56,7 @@ class AttestedHTTPSConnectionTest(parameterized.TestCase):
 
     # Mock the underlying socket
     self.conn.sock = mock.create_autospec(ssl.SSLSocket, instance=True)
+    self.conn.sock.session_reused = False
 
   @mock.patch.object(HTTPSConnection, "connect", autospec=True)
   def test_connect_success(self, mock_super_connect):
@@ -501,8 +504,169 @@ class AttestedHTTPSConnectionTest(parameterized.TestCase):
         [mock.call.validate(mock.ANY, b"fake_ekm"), mock.call.close()],
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="direct_ssl_socket",
+          wrap_in_ssl_transport=False,
+      ),
+      dict(
+          testcase_name="ssl_transport_wrapped_sslobj",
+          wrap_in_ssl_transport=True,
+      ),
+  )
+  @mock.patch.object(HTTPSConnection, "connect", autospec=True)
+  @mock.patch.object(HTTPSConnection, "request", autospec=True)
+  def test_connect_rejects_resumed_tls_session_and_closes_socket(
+      self, mock_super_request, mock_super_connect, wrap_in_ssl_transport
+  ):
+    del mock_super_connect
+    sock_close = mock.Mock()
+    if wrap_in_ssl_transport:
+      sock = types.SimpleNamespace(
+          sslobj=types.SimpleNamespace(session_reused=True),
+          close=sock_close,
+      )
+    else:
+      sock = types.SimpleNamespace(session_reused=True, close=sock_close)
+    self.conn.sock = sock
+    self.conn._ekm_exporter_fn = mock.create_autospec(
+        ekm_exporter.export_keying_material
+    )
 
-class AttestedHTTPSConnectionPoolTest(absltest.TestCase):
+    with mock.patch.object(self.conn, "close", wraps=self.conn.close) as close:
+      with self.assertRaisesRegex(
+          exceptions.AttestationHandshakeError, "resumption is not permitted"
+      ):
+        self.conn.connect()
+
+    close.assert_called_once()
+    sock_close.assert_called_once()
+    mock_super_request.assert_not_called()
+    self.conn._ekm_exporter_fn.assert_not_called()
+    self.assertFalse(self.conn.is_attested)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="direct_ssl_socket",
+          wrap_in_ssl_transport=False,
+      ),
+      dict(
+          testcase_name="ssl_transport_wrapped_sslobj",
+          wrap_in_ssl_transport=True,
+      ),
+  )
+  @mock.patch.object(HTTPSConnection, "connect", autospec=True)
+  @mock.patch.object(HTTPSConnection, "request", autospec=True)
+  @mock.patch.object(validator, "AttestationValidator", autospec=True)
+  def test_connect_allows_non_resumed_tls_session(
+      self,
+      mock_validator_cls,
+      mock_super_request,
+      mock_super_connect,
+      wrap_in_ssl_transport,
+  ):
+    del mock_super_connect, mock_super_request
+    if wrap_in_ssl_transport:
+      sock = types.SimpleNamespace(
+          sslobj=types.SimpleNamespace(session_reused=False),
+          close=mock.Mock(),
+      )
+    else:
+      sock = types.SimpleNamespace(session_reused=False, close=mock.Mock())
+    self.conn.sock = sock
+    mock_response = mock.create_autospec(urllib3.HTTPResponse, instance=True)
+    mock_response.status = 200
+    mock_response.headers = {"Content-Type": "application/x-protobuf"}
+    mock_response.data = (
+        attestation_pb2.AttestConnectionResponse().SerializeToString()
+    )
+    mock_response.__enter__.return_value = mock_response
+    self.conn.getresponse = mock.MagicMock(return_value=mock_response)
+    self.conn._ekm_exporter_fn = mock.create_autospec(
+        ekm_exporter.export_keying_material, return_value=b"fake_ekm"
+    )
+    self.conn._attestation_validator_cls = mock_validator_cls
+
+    self.conn.connect()
+
+    self.assertTrue(self.conn.is_attested)
+    self.conn._ekm_exporter_fn.assert_called_once()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="none_socket",
+          sock_attrs=None,
+          expected_error="does not report session_reused",
+      ),
+      dict(
+          testcase_name="missing_session_reused",
+          sock_attrs={},
+          expected_error="does not report session_reused",
+      ),
+      dict(
+          testcase_name="wrapped_missing_session_reused",
+          sock_attrs={},
+          wrap_in_ssl_transport=True,
+          expected_error="does not report session_reused",
+      ),
+      dict(
+          testcase_name="non_bool_none",
+          sock_attrs={"session_reused": None},
+          expected_error="session_reused is not a bool",
+      ),
+      dict(
+          testcase_name="non_bool_int",
+          sock_attrs={"session_reused": 0},
+          expected_error="session_reused is not a bool",
+      ),
+      dict(
+          testcase_name="wrapped_non_bool_str",
+          sock_attrs={"session_reused": "false"},
+          wrap_in_ssl_transport=True,
+          expected_error="session_reused is not a bool",
+      ),
+  )
+  @mock.patch.object(HTTPSConnection, "connect", autospec=True)
+  @mock.patch.object(HTTPSConnection, "request", autospec=True)
+  def test_connect_fails_closed_when_session_reused_unverifiable(
+      self,
+      mock_super_request,
+      mock_super_connect,
+      sock_attrs,
+      expected_error,
+      wrap_in_ssl_transport=False,
+  ):
+    del mock_super_connect
+    sock_close = mock.Mock()
+    if sock_attrs is None:
+      sock = None
+    elif wrap_in_ssl_transport:
+      sock = types.SimpleNamespace(
+          sslobj=types.SimpleNamespace(**sock_attrs),
+          close=sock_close,
+      )
+    else:
+      sock = types.SimpleNamespace(**sock_attrs, close=sock_close)
+    self.conn.sock = sock
+    self.conn._ekm_exporter_fn = mock.create_autospec(
+        ekm_exporter.export_keying_material
+    )
+
+    with mock.patch.object(self.conn, "close", wraps=self.conn.close) as close:
+      with self.assertRaisesRegex(
+          exceptions.AttestationHandshakeError, expected_error
+      ):
+        self.conn.connect()
+
+    close.assert_called_once()
+    if sock is not None:
+      sock_close.assert_called_once()
+    mock_super_request.assert_not_called()
+    self.conn._ekm_exporter_fn.assert_not_called()
+    self.assertFalse(self.conn.is_attested)
+
+
+class AttestedHTTPSConnectionPoolTest(parameterized.TestCase):
 
   def test_new_conn_creates_attested_connection(self):
     """Tests that the pool factory creates AttestedHTTPSConnection with correct args."""
@@ -530,6 +694,105 @@ class AttestedHTTPSConnectionPoolTest(absltest.TestCase):
     # Verify SSL kwargs passed through
     self.assertEqual(conn.ca_certs, "/path/to/ca")
     self.assertEqual(conn.cert_reqs, "CERT_REQUIRED")
+    self.assertEqual(conn.ssl_minimum_version, ssl.TLSVersion.TLSv1_3)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="omitted",
+          pool_kwargs={},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="explicit_none",
+          pool_kwargs={"ssl_minimum_version": None},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="generic_protocol_tls_client",
+          pool_kwargs={"ssl_version": ssl.PROTOCOL_TLS_CLIENT},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="explicit_tls_1_2",
+          pool_kwargs={"ssl_minimum_version": ssl.TLSVersion.TLSv1_2},
+          expected_min_version=ssl.TLSVersion.TLSv1_2,
+      ),
+      dict(
+          testcase_name="explicit_max_tls_1_3_keeps_default",
+          pool_kwargs={"ssl_maximum_version": ssl.TLSVersion.TLSv1_3},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="explicit_max_supported_keeps_default",
+          pool_kwargs={"ssl_maximum_version": ssl.TLSVersion.MAXIMUM_SUPPORTED},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="explicit_max_tls_1_2_does_not_conflict",
+          pool_kwargs={"ssl_maximum_version": ssl.TLSVersion.TLSv1_2},
+          expected_min_version=None,
+      ),
+      dict(
+          testcase_name="explicit_version_pinning_ssl_version",
+          pool_kwargs={"ssl_version": ssl.PROTOCOL_TLSv1_2},
+          expected_min_version=None,
+      ),
+      dict(
+          testcase_name="string_version_pinning_ssl_version",
+          pool_kwargs={"ssl_version": "TLSv1_2"},
+          expected_min_version=None,
+      ),
+      dict(
+          testcase_name="string_generic_protocol_tls_client",
+          pool_kwargs={"ssl_version": "TLS_CLIENT"},
+          expected_min_version=ssl.TLSVersion.TLSv1_3,
+      ),
+      dict(
+          testcase_name="explicit_ssl_context_skips_default",
+          pool_kwargs={},
+          use_ssl_context=True,
+          expected_min_version=None,
+      ),
+  )
+  def test_ssl_minimum_version_resolution(
+      self, pool_kwargs, expected_min_version, use_ssl_context=False
+  ):
+    kwargs = dict(pool_kwargs)
+    custom_ctx = None
+    if use_ssl_context:
+      custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+      kwargs["ssl_context"] = custom_ctx
+
+    direct_conn = connection.AttestedHTTPSConnection(
+        host="example.com", port=443, **kwargs
+    )
+    pool = connection.AttestedHTTPSConnectionPool(
+        host="example.com", port=443, **kwargs
+    )
+    pool_conn = pool._new_conn()
+    manager = connection.AttestedPoolManager(**kwargs)
+    manager_pool = manager._new_pool("https", "example.com", 443)
+    self.assertIsInstance(manager_pool, connection.AttestedHTTPSConnectionPool)
+    manager_conn = manager_pool._new_conn()
+
+    self.assertEqual(direct_conn.ssl_minimum_version, expected_min_version)
+    self.assertEqual(pool.ssl_minimum_version, expected_min_version)
+    self.assertEqual(pool_conn.ssl_minimum_version, expected_min_version)
+    self.assertEqual(manager_pool.ssl_minimum_version, expected_min_version)
+    self.assertEqual(manager_conn.ssl_minimum_version, expected_min_version)
+    if custom_ctx is not None:
+      self.assertIs(direct_conn.ssl_context, custom_ctx)
+      self.assertIs(pool_conn.ssl_context, custom_ctx)
+      self.assertIs(manager_conn.ssl_context, custom_ctx)
+    else:
+      # Verify urllib3 accepts the resulting combination without conflict.
+      ctx = urllib3_ssl.create_urllib3_context(
+          ssl_version=urllib3_ssl.resolve_ssl_version(pool_conn.ssl_version),
+          ssl_minimum_version=pool_conn.ssl_minimum_version,
+          ssl_maximum_version=pool_conn.ssl_maximum_version,
+      )
+      if expected_min_version is not None:
+        self.assertEqual(ctx.minimum_version, expected_min_version)
 
 
 class AttestedPoolManagerTest(absltest.TestCase):
@@ -595,6 +858,7 @@ class MutualAttestedHTTPSConnectionTest(parameterized.TestCase):
     )
     self.conn.sock = mock.create_autospec(ssl.SSLSocket, instance=True)
     self.conn.sock.version.return_value = "TLSv1.3"
+    self.conn.sock.session_reused = False
 
   def _stub_response(self, response: attestation_pb2.AttestConnectionResponse):
     """Makes `self.conn.getresponse` return `response` as a 200 protobuf."""
@@ -803,6 +1067,24 @@ class MutualAttestedHTTPSConnectionTest(parameterized.TestCase):
       self.prover.create_proof.assert_not_called()
     with self.subTest("NothingSent"):
       mock_super_request.assert_not_called()
+
+  @mock.patch.object(HTTPSConnection, "connect", autospec=True)
+  @mock.patch.object(HTTPSConnection, "request", autospec=True)
+  def test_resumed_tls_session_is_refused_before_client_proves_itself(
+      self, mock_super_request, mock_super_connect
+  ):
+    del mock_super_connect
+    self.conn.sock.session_reused = True
+
+    with self.assertRaisesRegex(
+        exceptions.AttestationHandshakeError, "resumption is not permitted"
+    ):
+      self.conn.connect()
+
+    self.export_ekm.assert_not_called()
+    self.prover.create_proof.assert_not_called()
+    mock_super_request.assert_not_called()
+    self.assertFalse(self.conn.is_attested)
 
   @mock.patch.object(HTTPSConnection, "request", autospec=True)
   def test_invalid_server_proof_propagates(self, mock_super_request):

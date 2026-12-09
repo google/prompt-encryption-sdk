@@ -44,6 +44,7 @@ import tink
 from urllib3 import connection
 from urllib3 import connectionpool
 from urllib3 import poolmanager
+from urllib3.util import ssl_ as urllib3_ssl
 
 from . import constants
 from . import exceptions
@@ -148,7 +149,10 @@ class AttestedHTTPSConnection(connection.HTTPSConnection):
         client's identity (default False); `attestation_prover`, which signs
         that proof and is required in mutual mode; and `revalidation_timeout`,
         seconds or a `timedelta` after which a server-only session attests again
-        (default 55 minutes).
+        (default 55 minutes). `ssl_minimum_version` defaults to
+        `ssl.TLSVersion.TLSv1_3` unless `ssl_context`, `ssl_minimum_version`, an
+        `ssl_maximum_version` below TLS 1.3, or a version-pinning `ssl_version`
+        is specified.
 
     Raises:
       ValueError: If `attestation_prover` is given without
@@ -177,6 +181,7 @@ class AttestedHTTPSConnection(connection.HTTPSConnection):
     # validates a token.
     self._attestation_expires_at: float | None = None
 
+    _apply_default_tls_minimum_version(kwargs)
     super().__init__(*args, **kwargs)
 
   def __repr__(self) -> str:
@@ -236,6 +241,7 @@ class AttestedHTTPSConnection(connection.HTTPSConnection):
 
   def _perform_attestation_handshake(self) -> None:
     """Executes server-only or mutual post-handshake attestation."""
+    _require_fresh_tls_session(self.sock)
     try:
       if self._mutual_attestation:
         self._perform_mutual_attestation()
@@ -593,12 +599,16 @@ class AttestedHTTPSConnectionPool(connectionpool.HTTPSConnectionPool):
       ekm_exporter_fn: Exports the TLS keying material of a socket.
       attestation_validator_cls: Makes the validator for the server's proof.
       **kwargs: Passed to `urllib3.connectionpool.HTTPSConnectionPool`.
+        `ssl_minimum_version` defaults to `ssl.TLSVersion.TLSv1_3` unless
+        `ssl_context`, `ssl_minimum_version`, an `ssl_maximum_version` below
+        TLS 1.3, or a version-pinning `ssl_version` is specified.
 
     Raises:
       ValueError: If `attestation_prover` is given without
         `mutual_attestation`, or `mutual_attestation` without it.
     """
     validate_mutual_settings(mutual_attestation, attestation_prover)
+    _apply_default_tls_minimum_version(kwargs)
     kwargs.update({
         "policy": policy,
         "mutual_attestation": mutual_attestation,
@@ -671,7 +681,10 @@ class AttestedPoolManager(poolmanager.PoolManager):
         session attests again on the same connection.
       ekm_exporter_fn: Exports the TLS keying material of a socket.
       attestation_validator_cls: Makes the validator for the server's proof.
-      **kwargs: Passed to `urllib3.poolmanager.PoolManager`.
+      **kwargs: Passed to `urllib3.poolmanager.PoolManager`. HTTPS pools default
+        `ssl_minimum_version` to `ssl.TLSVersion.TLSv1_3` unless `ssl_context`,
+        `ssl_minimum_version`, an `ssl_maximum_version` below TLS 1.3, or a
+        version-pinning `ssl_version` is specified.
 
     Raises:
       ValueError: If `attestation_prover` is given without
@@ -710,3 +723,48 @@ class AttestedPoolManager(poolmanager.PoolManager):
           **self.connection_pool_kw,
       )
     return super()._new_pool(scheme, host, port, request_context)
+
+
+def _apply_default_tls_minimum_version(kwargs: dict[str, Any]) -> None:
+  """Defaults `ssl_minimum_version` to TLS 1.3 when compatible with `kwargs`."""
+  if kwargs.get("ssl_context") is not None:
+    return
+  if kwargs.get("ssl_minimum_version") is not None:
+    return
+  max_version = kwargs.get("ssl_maximum_version")
+  if (
+      max_version is not None
+      and max_version != ssl.TLSVersion.MAXIMUM_SUPPORTED
+      and max_version < ssl.TLSVersion.TLSv1_3
+  ):
+    return
+  resolved_version = urllib3_ssl.resolve_ssl_version(kwargs.get("ssl_version"))
+  if resolved_version not in (
+      None,
+      ssl.PROTOCOL_TLS,
+      ssl.PROTOCOL_TLS_CLIENT,
+  ):
+    return
+  kwargs["ssl_minimum_version"] = ssl.TLSVersion.TLSv1_3
+
+
+def _require_fresh_tls_session(sock: Any) -> None:
+  """Raises unless `sock` (or `sslobj`) reports a non-resumed TLS session."""
+  try:
+    reused = sock.session_reused
+  except AttributeError:
+    try:
+      reused = sock.sslobj.session_reused
+    except AttributeError as e:
+      raise exceptions.AttestationHandshakeError(
+          "Cannot verify TLS session freshness: socket does not report"
+          " session_reused."
+      ) from e
+  if not isinstance(reused, bool):
+    raise exceptions.AttestationHandshakeError(
+        "Cannot verify TLS session freshness: session_reused is not a bool."
+    )
+  if reused:
+    raise exceptions.AttestationHandshakeError(
+        "TLS session resumption is not permitted for attested connections."
+    )
