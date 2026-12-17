@@ -19,6 +19,9 @@ WSGI server and on the ASGI server: the single round trip, policy rejection,
 the TLS 1.3 requirement, re-attestation, and token expiry. It uses the shared
 fakes in `../mutual_testlib.py`.
 
+`oidc_replay_testlib.py` verifies a recorded GCA token offline, against a saved
+JWK set at a fixed time. `offline_token_replay_test.py` tests it.
+
 ## Run the tests
 
 Install the package with the server and test dependencies. Then run pytest from
